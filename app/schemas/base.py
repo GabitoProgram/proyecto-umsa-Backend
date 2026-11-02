@@ -67,8 +67,36 @@ class AsientoOut(AsientoBase):
     id_aula: int
     model_config = ConfigDict(from_attributes=True)
 
+class BloqueBase(BaseModel):
+    nombre: str
+    direccion: Optional[str] = None
+    referencia: Optional[str] = None
+    activo: bool = True
+
+class BloqueCreate(BloqueBase):
+    pass
+
+class BloqueOut(BloqueBase):
+    id_bloque: int
+    model_config = ConfigDict(from_attributes=True)
+
+class PisoBase(BaseModel):
+    numero: int
+    nombre: Optional[str] = None
+    descripcion: Optional[str] = None
+    activo: bool = True
+
+class PisoCreate(PisoBase):
+    pass
+
+class PisoOut(PisoBase):
+    id_piso: int
+    id_bloque: int
+    model_config = ConfigDict(from_attributes=True)
+
 class AulaBase(BaseModel):
     nombre: str
+    id_piso: Optional[int] = None
     ubicacion: Optional[str] = None
     capacidad: int
     activa: bool = True

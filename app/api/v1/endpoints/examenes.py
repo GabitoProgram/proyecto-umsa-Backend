@@ -4,12 +4,12 @@ from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from pydantic import BaseModel, Field
-from sqlalchemy import distinct
+from sqlalchemy import distinct, func
 
 from app.core.database import get_db
 from app.api.deps import get_current_user, require_app_key, registrar_auditoria
 from app.models.usuario import Usuario, RolUsuario
-from app.models.academico import Examen
+from app.models.academico import Carrera, Examen
 from app.models.asignacion import Asignacion, Inscripcion
 from app.models.infraestructura import Aula, Asiento
 from app.models.postulante import Postulante
@@ -50,6 +50,9 @@ def listar_postulantes_examen(
             Asignacion.id_inscripcion == inscripcion.id_inscripcion,
             Asignacion.id_examen == id_examen
         ).first()
+        aula = asignacion.aula if asignacion else None
+        piso = aula.piso if aula else None
+        bloque = piso.bloque if piso else None
         resultado.append({
             "id_postulante": postulante.id_postulante,
             "id_inscripcion": inscripcion.id_inscripcion,
@@ -64,7 +67,11 @@ def listar_postulantes_examen(
             "rostro_habilitado": bool(rostro and rostro.habilitada),
             "id_asignacion": asignacion.id_asignacion if asignacion else None,
             "numero_asiento": asignacion.asiento.numero_asiento if asignacion and asignacion.asiento else None,
-            "nombre_aula": asignacion.aula.nombre if asignacion and asignacion.aula else None
+            "nombre_aula": aula.nombre if aula else None,
+            "nombre_bloque": bloque.nombre if bloque else None,
+            "nombre_piso": (
+                (piso.nombre or f"Piso {piso.numero}") if piso else None
+            ),
         })
     return resultado
 
@@ -171,6 +178,7 @@ def examenes_activos_ahora(
                 "id_examen": examen.id_examen,
                 "materia": examen.materia,
                 "id_carrera": examen.id_carrera,
+                "carrera": examen.carrera.nombre if examen.carrera else None,
                 "id_gestion": examen.id_gestion,
                 "fecha": examen.fecha,
                 "hora_inicio": examen.hora_inicio,
@@ -204,6 +212,98 @@ def contadores_examenes_activos(
         _contadores_cache["datos"] = datos
         _contadores_cache["t"] = time.monotonic()
         return datos
+
+
+# Resumen del día agrupado por carrera: una sola consulta agregada por grupo,
+# cacheada unos segundos para que todas las estaciones compartan el resultado.
+_CONTADORES_HOY_TTL_S = 3.0
+_contadores_hoy_cache = {"t": 0.0, "datos": None}
+_contadores_hoy_lock = threading.Lock()
+
+
+@router.get("/contadores-hoy")
+def contadores_examenes_hoy(
+    db: Session = Depends(get_db),
+    _: None = Depends(require_app_key)
+):
+    datos = _contadores_hoy_cache["datos"]
+    if datos is not None and time.monotonic() - _contadores_hoy_cache["t"] < _CONTADORES_HOY_TTL_S:
+        return datos
+    with _contadores_hoy_lock:
+        datos = _contadores_hoy_cache["datos"]
+        if datos is not None and time.monotonic() - _contadores_hoy_cache["t"] < _CONTADORES_HOY_TTL_S:
+            return datos
+        datos = _calcular_contadores_hoy(db)
+        _contadores_hoy_cache["datos"] = datos
+        _contadores_hoy_cache["t"] = time.monotonic()
+        return datos
+
+
+def _calcular_contadores_hoy(db: Session):
+    hoy = datetime.now().date()
+    filas = (
+        db.query(Examen, Carrera.nombre)
+        .join(Carrera, Carrera.id_carrera == Examen.id_carrera)
+        .filter(Examen.fecha == hoy)
+        .order_by(Carrera.nombre.asc(), Examen.materia.asc())
+        .all()
+    )
+
+    grupos = {}
+    for examen, carrera_nombre in filas:
+        clave = (examen.id_gestion, examen.id_carrera)
+        grupo = grupos.setdefault(clave, {
+            "id_gestion": examen.id_gestion,
+            "id_carrera": examen.id_carrera,
+            "carrera": carrera_nombre or "Carrera",
+            "materias": [],
+            "examen_ids": [],
+        })
+        if examen.materia and examen.materia not in grupo["materias"]:
+            grupo["materias"].append(examen.materia)
+        grupo["examen_ids"].append(examen.id_examen)
+
+    carreras = []
+    for grupo in grupos.values():
+        total = db.query(func.count(Inscripcion.id_inscripcion)).filter(
+            Inscripcion.id_gestion == grupo["id_gestion"],
+            Inscripcion.id_carrera == grupo["id_carrera"],
+            Inscripcion.estado == "HABILITADO",
+        ).scalar() or 0
+        ingresados = db.query(
+            func.count(distinct(RegistroIngreso.id_inscripcion))
+        ).filter(
+            RegistroIngreso.id_examen.in_(grupo["examen_ids"]),
+            RegistroIngreso.resultado == ResultadoMarcacion.ACEPTADO,
+        ).scalar() or 0
+        ingresados = min(ingresados, total) if total else ingresados
+        pendientes = max(0, total - ingresados)
+        carreras.append({
+            "id_carrera": grupo["id_carrera"],
+            "carrera": grupo["carrera"],
+            "materia": ", ".join(grupo["materias"]),
+            "total_inscritos": total,
+            "total_ingresados": ingresados,
+            "total_pendientes": pendientes,
+            "porcentaje_asistencia": (
+                round(ingresados / total * 100, 2) if total else 0.0
+            ),
+        })
+
+    total_postulantes = sum(item["total_inscritos"] for item in carreras)
+    total_ingresados = sum(item["total_ingresados"] for item in carreras)
+    total_pendientes = max(0, total_postulantes - total_ingresados)
+    return {
+        "fecha": hoy.isoformat(),
+        "total_postulantes": total_postulantes,
+        "total_ingresados": total_ingresados,
+        "total_pendientes": total_pendientes,
+        "porcentaje_asistencia": (
+            round(total_ingresados / total_postulantes * 100, 2)
+            if total_postulantes else 0.0
+        ),
+        "carreras": carreras,
+    }
 
 
 def _calcular_contadores_examenes_activos(db: Session):

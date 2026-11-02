@@ -10,8 +10,14 @@ class MarcacionRespuestaOut(BaseModel):
     id_postulante: Optional[int] = None
     ci: Optional[str] = None
     nombre_completo: Optional[str] = None
+    id_examen: Optional[int] = None
+    materia: Optional[str] = None
+    carrera: Optional[str] = None
     aula: Optional[str] = None
     numero_asiento: Optional[int] = None
+    piso: Optional[str] = None
+    bloque: Optional[str] = None
+    direccion_bloque: Optional[str] = None
     score_similitud: Optional[float] = None
     fecha_hora: datetime
 

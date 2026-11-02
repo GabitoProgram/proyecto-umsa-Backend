@@ -1,9 +1,12 @@
 import base64
+import hashlib
+import threading
 from datetime import datetime, timedelta, time
+from time import monotonic
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, Query, Response
 from sqlalchemy.orm import Session
-from sqlalchemy import func, distinct
+from sqlalchemy import func, distinct, and_, or_
 
 from app.core.database import get_db
 from app.api.deps import require_app_key
@@ -25,6 +28,98 @@ marking_router = APIRouter(prefix="/marcacion", tags=["Control de Acceso y Marca
 # Umbral de similitud (score 0-100) que el cliente debe alcanzar para que
 # el servidor confíe en la verificación hecha localmente con la SDK del lector.
 UMBRAL_HUELLA_CLIENTE = 60
+
+_VERSION_PLANTILLAS_TTL_S = 5.0
+_version_plantillas_cache = {}
+_version_plantillas_lock = threading.Lock()
+
+
+def _examenes_plantillas(db: Session, id_examen: Optional[int]):
+    ahora = datetime.now()
+    examenes = []
+    if id_examen:
+        elegido = db.query(Examen).filter(Examen.id_examen == id_examen).first()
+        if elegido:
+            examenes.append(elegido)
+    for examen in db.query(Examen).filter(Examen.fecha == ahora.date()).all():
+        if all(examen.id_examen != e.id_examen for e in examenes):
+            examenes.append(examen)
+    return examenes
+
+
+def _filtros_inscripcion_plantillas(examenes):
+    return or_(*[
+        and_(
+            Inscripcion.id_gestion == activo.id_gestion,
+            Inscripcion.id_carrera == activo.id_carrera,
+        )
+        for activo in examenes
+    ])
+
+
+def _version_plantillas(db: Session, examenes, limite: int) -> str:
+    fecha = datetime.now().date().isoformat()
+    if not examenes:
+        return hashlib.sha256(f"sin-examenes:{fecha}".encode("utf-8")).hexdigest()
+
+    clave = (
+        tuple(sorted(examen.id_examen for examen in examenes)),
+        fecha,
+        int(limite),
+    )
+    with _version_plantillas_lock:
+        entrada = _version_plantillas_cache.get(clave)
+        if entrada and monotonic() - entrada[0] < _VERSION_PLANTILLAS_TTL_S:
+            return entrada[1]
+
+    filas = db.query(
+        Huella.id_huella,
+        Huella.id_postulante,
+        Huella.tipo_dedo,
+        Huella.habilitada,
+        Huella.fecha_registro,
+        Postulante.ci,
+        Postulante.nombres,
+        Postulante.apellidos,
+        func.md5(Huella.plantilla_biometrica),
+    ).join(
+        Inscripcion, Inscripcion.id_postulante == Postulante.id_postulante
+    ).join(
+        Huella, Huella.id_postulante == Postulante.id_postulante
+    ).filter(
+        Inscripcion.estado == "HABILITADO",
+        _filtros_inscripcion_plantillas(examenes),
+    ).order_by(Huella.id_huella).all()
+
+    digest = hashlib.sha256(repr(clave).encode("utf-8"))
+    vistos = set()
+    for fila in filas:
+        if fila[0] in vistos:
+            continue
+        vistos.add(fila[0])
+        digest.update(repr(tuple(fila)).encode("utf-8"))
+    version = digest.hexdigest()
+
+    with _version_plantillas_lock:
+        _version_plantillas_cache[clave] = (monotonic(), version)
+    return version
+
+
+def _datos_ubicacion_aula(
+    aula: Optional[Aula],
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Devuelve (bloque, dirección, piso) a partir del aula asignada."""
+    piso = aula.piso if aula else None
+    bloque = piso.bloque if piso else None
+    piso_nombre = (
+        (piso.nombre or f"Piso {piso.numero}") if piso else None
+    )
+    return (
+        bloque.nombre if bloque else None,
+        bloque.direccion if bloque else None,
+        piso_nombre,
+    )
+
 
 def validar_cuatro_reglas_y_registrar(
     db: Session,
@@ -127,6 +222,9 @@ def validar_cuatro_reglas_y_registrar(
             id_postulante=postulante.id_postulante,
             ci=postulante.ci,
             nombre_completo=f"{postulante.nombres} {postulante.apellidos}",
+            id_examen=examen.id_examen,
+            materia=examen.materia,
+            carrera=inscripcion.carrera.nombre if inscripcion.carrera else None,
             mensaje="Acceso denegado: Fuera del horario programado para el examen",
             score_similitud=score,
             fecha_hora=ahora
@@ -148,6 +246,7 @@ def validar_cuatro_reglas_y_registrar(
     if asignacion:
         aula = db.query(Aula).filter(Aula.id_aula == asignacion.id_aula).first()
         asiento = db.query(Asiento).filter(Asiento.id_asiento == asignacion.id_asiento).first()
+    bloque_nombre, bloque_direccion, piso_nombre = _datos_ubicacion_aula(aula)
 
     if ingreso_previo:
         return MarcacionRespuestaOut(
@@ -156,8 +255,14 @@ def validar_cuatro_reglas_y_registrar(
             id_postulante=postulante.id_postulante,
             ci=postulante.ci,
             nombre_completo=f"{postulante.nombres} {postulante.apellidos}",
+            id_examen=examen.id_examen,
+            materia=examen.materia,
+            carrera=inscripcion.carrera.nombre if inscripcion.carrera else None,
             aula=aula.nombre if aula else "Sin asignar",
             numero_asiento=asiento.numero_asiento if asiento else 0,
+            piso=piso_nombre,
+            bloque=bloque_nombre,
+            direccion_bloque=bloque_direccion,
             mensaje=(
                 "ACCESO YA REGISTRADO A LAS "
                 f"{ingreso_previo.fecha_hora.strftime('%H:%M:%S')}"
@@ -187,8 +292,14 @@ def validar_cuatro_reglas_y_registrar(
         id_postulante=postulante.id_postulante,
         ci=postulante.ci,
         nombre_completo=f"{postulante.nombres} {postulante.apellidos}",
+        id_examen=examen.id_examen,
+        materia=examen.materia,
+        carrera=inscripcion.carrera.nombre if inscripcion.carrera else None,
         aula=aula.nombre if aula else "Sin asignar",
         numero_asiento=asiento.numero_asiento if asiento else 0,
+        piso=piso_nombre,
+        bloque=bloque_nombre,
+        direccion_bloque=bloque_direccion,
         mensaje="ACCESO CONCEDIDO - Bienvenido",
         score_similitud=score,
         fecha_hora=ahora
@@ -300,38 +411,51 @@ def obtener_plantilla_huella(
     return Response(content=huella.plantilla_biometrica, media_type="application/octet-stream")
 
 
+@router.get("/plantillas-examen/version")
+@marking_router.get("/plantillas-examen/version")
+def obtener_version_plantillas_examen(
+    id_examen: Optional[int] = Query(None),
+    limite: int = Query(20000, ge=1, le=50000),
+    db: Session = Depends(get_db),
+    _: None = Depends(require_app_key)
+):
+    examenes = _examenes_plantillas(db, id_examen)
+    return {
+        "version": _version_plantillas(db, examenes, limite),
+        "examenes": [examen.id_examen for examen in examenes],
+    }
+
+
 @router.get("/plantillas-examen")
 @marking_router.get("/plantillas-examen")
 def obtener_plantillas_examen(
     id_examen: Optional[int] = Query(None),
-    limite: int = Query(300, ge=1, le=1000),
+    limite: int = Query(20000, ge=1, le=50000),
     db: Session = Depends(get_db),
     _: None = Depends(require_app_key)
 ):
-    """Devuelve las huellas **habilitadas** de los postulantes del examen.
+    """Devuelve las huellas habilitadas de los postulantes de los exámenes de hoy.
 
-    Es lo que permite la identificación automática: el cliente baja esta
-    lista, apoya el dedo en el lector y va probando plantilla por plantilla
-    hasta encontrar a quién pertenece, sin que el postulante tenga que
-    buscar su nombre antes.
+    Se incluyen todos los exámenes activos del día (no solo uno) para que una
+    estación pueda reconocer a postulantes de varias carreras que rinden a la
+    misma hora. La consulta se hace en bloque para no repetir una consulta por
+    postulante cuando hay miles de registros.
 
-    Los postulantes que sí tienen huellas registradas pero ninguna
-    habilitada vuelven aparte en ``sin_habilitar``, para que la estación
-    pueda avisarles en vez de mostrar un "no reconocido" confuso.
+    Los postulantes que sí tienen huellas registradas pero ninguna habilitada
+    vuelven aparte en ``sin_habilitar``, para que la estación pueda avisarles
+    en vez de mostrar un "no reconocido" confuso.
     """
-    ahora = datetime.now()
-
-    examenes = []
-    if id_examen:
-        elegido = db.query(Examen).filter(Examen.id_examen == id_examen).first()
-        if elegido:
-            examenes.append(elegido)
-    for examen in db.query(Examen).filter(Examen.fecha == ahora.date()).all():
-        if all(examen.id_examen != e.id_examen for e in examenes):
-            examenes.append(examen)
+    examenes = _examenes_plantillas(db, id_examen)
+    version = _version_plantillas(db, examenes, limite)
 
     if not examenes:
-        return {"examen": None, "total": 0, "candidatos": [], "sin_habilitar": []}
+        return {
+            "version": version,
+            "examen": None,
+            "total": 0,
+            "candidatos": [],
+            "sin_habilitar": [],
+        }
 
     examen = examenes[0]
     contexto = {
@@ -340,30 +464,38 @@ def obtener_plantillas_examen(
         "carrera": examen.carrera.nombre if examen.carrera else None,
     }
 
-    # Postulantes con inscripción vigente en alguno de los exámenes de hoy
-    postulantes = []
-    vistos = set()
-    for activo in examenes:
-        filas = db.query(Postulante).join(
-            Inscripcion, Inscripcion.id_postulante == Postulante.id_postulante
-        ).filter(
-            Inscripcion.id_gestion == activo.id_gestion,
-            Inscripcion.id_carrera == activo.id_carrera,
-            Inscripcion.estado == "HABILITADO"
-        ).all()
-        for postulante in filas:
-            if postulante.id_postulante in vistos:
-                continue
-            vistos.add(postulante.id_postulante)
-            postulantes.append(postulante)
+    filtros_inscripcion = _filtros_inscripcion_plantillas(examenes)
+    filas = db.query(Postulante, Huella).join(
+        Inscripcion, Inscripcion.id_postulante == Postulante.id_postulante
+    ).join(
+        Huella, Huella.id_postulante == Postulante.id_postulante
+    ).filter(
+        Inscripcion.estado == "HABILITADO",
+        filtros_inscripcion,
+    ).order_by(
+        Postulante.id_postulante,
+        Huella.tipo_dedo,
+        Huella.id_huella,
+    ).all()
+
+    por_postulante = {}
+    vistos_huella = set()
+    for postulante, huella in filas:
+        if huella.id_huella in vistos_huella:
+            continue
+        vistos_huella.add(huella.id_huella)
+        entrada = por_postulante.setdefault(
+            postulante.id_postulante,
+            {"postulante": postulante, "huellas": []},
+        )
+        entrada["huellas"].append(huella)
 
     candidatos = []
     sin_habilitar = []
-    for postulante in postulantes:
+    for entrada in por_postulante.values():
+        postulante = entrada["postulante"]
+        huellas = entrada["huellas"]
         nombre = f"{postulante.nombres} {postulante.apellidos}"
-        huellas = db.query(Huella).filter(
-            Huella.id_postulante == postulante.id_postulante
-        ).all()
         habilitadas = [
             h for h in huellas if h.habilitada and h.plantilla_biometrica
         ]
@@ -390,6 +522,7 @@ def obtener_plantillas_examen(
             })
 
     return {
+        "version": version,
         "examen": contexto,
         "total": len(candidatos),
         "candidatos": candidatos,
@@ -433,8 +566,26 @@ def verificar_huella_1a1(
             score_similitud=score,
             fecha_hora=datetime.now()
         )
+    # La estación puede estar configurada con un examen, pero el postulante
+    # identificado puede pertenecer a otra de las carreras que rinden hoy a la
+    # misma hora. Se resuelve su examen real antes de validar y registrar.
+    examen_contexto, _, _ = _buscar_contexto_examen(db, postulante, id_examen)
+    if examen_contexto is None:
+        return MarcacionRespuestaOut(
+            resultado=ResultadoMarcacion.RECHAZADO,
+            metodo=MetodoMarcacion.HUELLA,
+            id_postulante=id_postulante,
+            ci=postulante.ci,
+            nombre_completo=f"{postulante.nombres} {postulante.apellidos}",
+            mensaje=(
+                "El postulante no tiene una inscripción vigente en los "
+                "exámenes de hoy"
+            ),
+            score_similitud=score,
+            fecha_hora=datetime.now()
+        )
     return validar_cuatro_reglas_y_registrar(
-        db, id_examen, postulante, MetodoMarcacion.HUELLA, score
+        db, examen_contexto.id_examen, postulante, MetodoMarcacion.HUELLA, score
     )
 
 
@@ -597,12 +748,19 @@ def identificar_rostro_automatico(
         })
         return respuesta
 
+    aula_asignada = asignacion.aula if asignacion else None
+    bloque_nombre, bloque_direccion, piso_nombre = _datos_ubicacion_aula(
+        aula_asignada
+    )
     respuesta.update({
         "id_examen": examen.id_examen,
         "materia": examen.materia,
         "carrera": inscripcion.carrera.nombre if inscripcion.carrera else None,
-        "aula": asignacion.aula.nombre if asignacion and asignacion.aula else "Sin asignar",
+        "aula": aula_asignada.nombre if aula_asignada else "Sin asignar",
         "numero_asiento": asignacion.asiento.numero_asiento if asignacion and asignacion.asiento else None,
+        "piso": piso_nombre,
+        "bloque": bloque_nombre,
+        "direccion_bloque": bloque_direccion,
     })
 
     # Evitar duplicar el registro si el mismo postulante se detecta de nuevo

@@ -3,18 +3,32 @@ from datetime import datetime
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Query
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
 from app.api.deps import get_current_user, require_super_admin, registrar_auditoria
 from app.models.usuario import Usuario
 from app.models.asignacion import Asignacion, Inscripcion
 from app.models.academico import Examen
-from app.models.infraestructura import Aula, Asiento
+from app.models.infraestructura import Bloque, Piso, Aula, Asiento
 from app.models.marcacion import RegistroIngreso
-from app.schemas.asignacion import AsignacionAulaIn, AsignacionOut
+from app.schemas.asignacion import AsignacionAulaIn, AsignacionManualIn, AsignacionOut
 
 router = APIRouter(prefix="/asignaciones", tags=["Asignaciones y Sorteo de Asientos"])
+
+
+def _etiqueta_piso(piso: Piso | None) -> str | None:
+    if piso is None:
+        return None
+    return piso.nombre or f"Piso {piso.numero}"
+
+
+def _nombres_ubicacion(aula: Aula | None):
+    if aula is None:
+        return None, None
+    piso = aula.piso
+    bloque = piso.bloque if piso else None
+    return (bloque.nombre if bloque else None, _etiqueta_piso(piso))
 
 
 class SorteoExamenIn(BaseModel):
@@ -43,6 +57,134 @@ class DisponibilidadOut(BaseModel):
 class EditarAsignacionIn(BaseModel):
     id_aula: int
     id_asiento: int
+
+
+def _validar_inscripcion_examen(
+    db: Session, id_inscripcion: int, id_examen: int
+) -> tuple[Inscripcion, Examen]:
+    inscripcion = db.query(Inscripcion).filter(
+        Inscripcion.id_inscripcion == id_inscripcion
+    ).first()
+    if not inscripcion:
+        raise HTTPException(status_code=404, detail="Inscripción no encontrada")
+
+    examen = db.query(Examen).filter(Examen.id_examen == id_examen).first()
+    if not examen:
+        raise HTTPException(status_code=404, detail="Examen no encontrado")
+
+    if examen.id_carrera != inscripcion.id_carrera:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Inconsistencia académica: el examen no corresponde a la "
+                "carrera inscrita por el postulante"
+            ),
+        )
+    if examen.id_gestion != inscripcion.id_gestion:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Inconsistencia académica: el examen no corresponde a la "
+                "gestión de la inscripción"
+            ),
+        )
+    if inscripcion.estado != "HABILITADO":
+        raise HTTPException(
+            status_code=409,
+            detail="Solo se pueden asignar asientos a inscripciones habilitadas",
+        )
+    return inscripcion, examen
+
+
+@router.post("/asignar-manual", response_model=AsignacionOut, status_code=201)
+def asignar_manual(
+    payload: AsignacionManualIn,
+    db: Session = Depends(get_db),
+    admin: Usuario = Depends(get_current_user),
+):
+    """Asigna manualmente un aula y un asiento concreto a una inscripción."""
+    _, examen = _validar_inscripcion_examen(
+        db, payload.id_inscripcion, payload.id_examen
+    )
+
+    asignacion_previa = db.query(Asignacion).filter(
+        Asignacion.id_inscripcion == payload.id_inscripcion,
+        Asignacion.id_examen == payload.id_examen,
+    ).first()
+    if asignacion_previa:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "El postulante ya tiene aula y asiento asignados para este "
+                "examen"
+            ),
+        )
+
+    aula = db.query(Aula).filter(
+        Aula.id_aula == payload.id_aula,
+        Aula.activa.is_(True),
+    ).first()
+    if not aula:
+        raise HTTPException(status_code=404, detail="Aula no encontrada o inactiva")
+
+    asiento = db.query(Asiento).filter(
+        Asiento.id_asiento == payload.id_asiento,
+        Asiento.id_aula == payload.id_aula,
+        Asiento.habilitado.is_(True),
+    ).first()
+    if not asiento:
+        raise HTTPException(
+            status_code=400,
+            detail="El asiento no existe, está deshabilitado o no pertenece al aula",
+        )
+
+    ocupado = db.query(Asignacion).filter(
+        Asignacion.id_examen == examen.id_examen,
+        Asignacion.id_asiento == payload.id_asiento,
+    ).first()
+    if ocupado:
+        raise HTTPException(
+            status_code=409,
+            detail="Ese asiento ya está asignado a otro postulante en este examen",
+        )
+
+    ahora = datetime.utcnow()
+    nueva = Asignacion(
+        id_inscripcion=payload.id_inscripcion,
+        id_examen=payload.id_examen,
+        id_aula=payload.id_aula,
+        id_asiento=payload.id_asiento,
+        asignado_por=admin.id_usuario,
+        fecha_asignacion=ahora,
+    )
+    db.add(nueva)
+    db.commit()
+    db.refresh(nueva)
+
+    registrar_auditoria(
+        db,
+        admin.id_usuario,
+        "ASIGNACION_MANUAL",
+        "asignaciones",
+        (
+            f"Inscripción {payload.id_inscripcion}: aula {aula.nombre}, "
+            f"asiento #{asiento.numero_asiento}"
+        ),
+    )
+    bloque_nombre, piso_nombre = _nombres_ubicacion(aula)
+    return AsignacionOut(
+        id_asignacion=nueva.id_asignacion,
+        id_inscripcion=nueva.id_inscripcion,
+        id_examen=nueva.id_examen,
+        id_aula=nueva.id_aula,
+        id_asiento=nueva.id_asiento,
+        numero_asiento=asiento.numero_asiento,
+        nombre_aula=aula.nombre,
+        nombre_bloque=bloque_nombre,
+        nombre_piso=piso_nombre,
+        fecha_asignacion=nueva.fecha_asignacion,
+        fecha_sorteo_asiento=nueva.fecha_sorteo_asiento,
+    )
 
 
 @router.patch("/{id_asignacion}", response_model=AsignacionOut)
@@ -98,6 +240,7 @@ def editar_asignacion(
         "asignaciones",
         f"Asignación {id_asignacion}: aula {aula.nombre}, asiento #{asiento.numero_asiento}",
     )
+    bloque_nombre, piso_nombre = _nombres_ubicacion(aula)
     return AsignacionOut(
         id_asignacion=asignacion.id_asignacion,
         id_inscripcion=asignacion.id_inscripcion,
@@ -106,6 +249,8 @@ def editar_asignacion(
         id_asiento=asignacion.id_asiento,
         numero_asiento=asiento.numero_asiento,
         nombre_aula=aula.nombre,
+        nombre_bloque=bloque_nombre,
+        nombre_piso=piso_nombre,
         fecha_asignacion=asignacion.fecha_asignacion,
         fecha_sorteo_asiento=asignacion.fecha_sorteo_asiento,
     )
@@ -254,6 +399,7 @@ def asignar_aula_y_sortear_asiento(
         f"Inscripción {payload.id_inscripcion} asignada a Aula {aula.nombre}, Asiento #{asiento_sorteado.numero_asiento}"
     )
 
+    bloque_nombre, piso_nombre = _nombres_ubicacion(aula)
     return AsignacionOut(
         id_asignacion=nueva_asignacion.id_asignacion,
         id_inscripcion=nueva_asignacion.id_inscripcion,
@@ -262,6 +408,8 @@ def asignar_aula_y_sortear_asiento(
         id_asiento=nueva_asignacion.id_asiento,
         numero_asiento=asiento_sorteado.numero_asiento,
         nombre_aula=aula.nombre,
+        nombre_bloque=bloque_nombre,
+        nombre_piso=piso_nombre,
         fecha_asignacion=nueva_asignacion.fecha_asignacion,
         fecha_sorteo_asiento=nueva_asignacion.fecha_sorteo_asiento
     )
@@ -281,7 +429,9 @@ def sortear_asientos_examen(
     if not ids_aulas:
         raise HTTPException(status_code=422, detail="Debe indicar al menos un aula")
 
-    aulas = db.query(Aula).filter(
+    aulas = db.query(Aula).options(
+        joinedload(Aula.piso).joinedload(Piso.bloque)
+    ).filter(
         Aula.id_aula.in_(ids_aulas),
         Aula.activa.is_(True)
     ).all()
@@ -300,6 +450,9 @@ def sortear_asientos_examen(
 
     random.shuffle(asientos_libres)
     nombres_aula = {aula.id_aula: aula.nombre for aula in aulas}
+    ubicaciones_aula = {
+        aula.id_aula: _nombres_ubicacion(aula) for aula in aulas
+    }
     ahora = datetime.utcnow()
     nuevas = []
     for inscripcion, asiento in zip(pendientes, asientos_libres):
@@ -314,6 +467,9 @@ def sortear_asientos_examen(
         )
         asignacion._numero_asiento = asiento.numero_asiento
         asignacion._nombre_aula = nombres_aula.get(asiento.id_aula, "Aula")
+        asignacion._nombre_bloque, asignacion._nombre_piso = ubicaciones_aula.get(
+            asiento.id_aula, (None, None)
+        )
         nuevas.append(asignacion)
 
     db.add_all(nuevas)
@@ -338,6 +494,8 @@ def sortear_asientos_examen(
         id_asiento=asignacion.id_asiento,
         numero_asiento=asignacion._numero_asiento,
         nombre_aula=asignacion._nombre_aula,
+        nombre_bloque=asignacion._nombre_bloque,
+        nombre_piso=asignacion._nombre_piso,
         fecha_asignacion=asignacion.fecha_asignacion,
         fecha_sorteo_asiento=asignacion.fecha_sorteo_asiento
     ) for asignacion in nuevas]
@@ -376,22 +534,28 @@ def listar_asignaciones_examen(
     db: Session = Depends(get_db),
     _: Usuario = Depends(get_current_user)
 ):
-    asignaciones = db.query(Asignacion).filter(Asignacion.id_examen == id_examen).all()
-    resultado = []
-    for a in asignaciones:
-        asiento = db.query(Asiento).filter(Asiento.id_asiento == a.id_asiento).first()
-        aula = db.query(Aula).filter(Aula.id_aula == a.id_aula).first()
-        resultado.append(
-            AsignacionOut(
-                id_asignacion=a.id_asignacion,
-                id_inscripcion=a.id_inscripcion,
-                id_examen=a.id_examen,
-                id_aula=a.id_aula,
-                id_asiento=a.id_asiento,
-                numero_asiento=asiento.numero_asiento if asiento else 0,
-                nombre_aula=aula.nombre if aula else "N/A",
-                fecha_asignacion=a.fecha_asignacion,
-                fecha_sorteo_asiento=a.fecha_sorteo_asiento
-            )
+    filas = db.query(Asignacion, Asiento, Aula, Piso, Bloque).outerjoin(
+        Asiento, Asiento.id_asiento == Asignacion.id_asiento
+    ).outerjoin(
+        Aula, Aula.id_aula == Asignacion.id_aula
+    ).outerjoin(
+        Piso, Piso.id_piso == Aula.id_piso
+    ).outerjoin(
+        Bloque, Bloque.id_bloque == Piso.id_bloque
+    ).filter(Asignacion.id_examen == id_examen).all()
+    return [
+        AsignacionOut(
+            id_asignacion=a.id_asignacion,
+            id_inscripcion=a.id_inscripcion,
+            id_examen=a.id_examen,
+            id_aula=a.id_aula,
+            id_asiento=a.id_asiento,
+            numero_asiento=asiento.numero_asiento if asiento else 0,
+            nombre_aula=aula.nombre if aula else "N/A",
+            nombre_bloque=bloque.nombre if bloque else None,
+            nombre_piso=_etiqueta_piso(piso),
+            fecha_asignacion=a.fecha_asignacion,
+            fecha_sorteo_asiento=a.fecha_sorteo_asiento
         )
-    return resultado
+        for a, asiento, aula, piso, bloque in filas
+    ]

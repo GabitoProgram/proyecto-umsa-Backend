@@ -1,19 +1,64 @@
-from sqlalchemy import Column, Integer, String, Boolean, ForeignKey, UniqueConstraint, CheckConstraint
+from datetime import datetime
+from sqlalchemy import (
+    Column, Integer, String, Boolean, DateTime, ForeignKey,
+    UniqueConstraint, CheckConstraint,
+)
 from sqlalchemy.orm import relationship
 from app.core.database import Base
+
+class Bloque(Base):
+    __tablename__ = "bloques"
+
+    id_bloque = Column(Integer, primary_key=True, index=True)
+    nombre = Column(String(100), unique=True, nullable=False)
+    direccion = Column(String(200), nullable=True)
+    referencia = Column(String(200), nullable=True)
+    activo = Column(Boolean, default=True, nullable=False)
+    fecha_registro = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+    pisos = relationship(
+        "Piso",
+        back_populates="bloque",
+        cascade="all, delete-orphan",
+        order_by="Piso.numero",
+    )
+
+class Piso(Base):
+    __tablename__ = "pisos"
+    __table_args__ = (
+        UniqueConstraint("id_bloque", "numero", name="uq_pisos_bloque_numero"),
+        CheckConstraint("numero >= 0", name="pisos_numero_check"),
+    )
+
+    id_piso = Column(Integer, primary_key=True, index=True)
+    id_bloque = Column(
+        Integer, ForeignKey("bloques.id_bloque", ondelete="RESTRICT"), nullable=False
+    )
+    numero = Column(Integer, nullable=False)
+    nombre = Column(String(50), nullable=True)
+    descripcion = Column(String(200), nullable=True)
+    activo = Column(Boolean, default=True, nullable=False)
+
+    bloque = relationship("Bloque", back_populates="pisos")
+    aulas = relationship("Aula", back_populates="piso", order_by="Aula.nombre")
 
 class Aula(Base):
     __tablename__ = "aulas"
     __table_args__ = (
         CheckConstraint('capacidad > 0', name='aulas_capacidad_check'),
+        UniqueConstraint("id_piso", "nombre", name="uq_aulas_piso_nombre"),
     )
 
     id_aula = Column(Integer, primary_key=True, index=True)
-    nombre = Column(String(100), unique=True, nullable=False)
+    id_piso = Column(
+        Integer, ForeignKey("pisos.id_piso", ondelete="RESTRICT"), nullable=True
+    )
+    nombre = Column(String(100), nullable=False)
     ubicacion = Column(String(150), nullable=True)
     capacidad = Column(Integer, nullable=False)
     activa = Column(Boolean, default=True, nullable=False)
 
+    piso = relationship("Piso", back_populates="aulas")
     asientos = relationship("Asiento", back_populates="aula", cascade="all, delete-orphan")
     asignaciones = relationship(
         "Asignacion",
