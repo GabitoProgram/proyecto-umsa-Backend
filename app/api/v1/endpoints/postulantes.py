@@ -21,7 +21,10 @@ MAXIMO_CARRERAS = 2
 
 
 def _respuesta_con_biometria(
-    postulante: Postulante, rostro, cantidad_huellas: int
+    postulante: Postulante,
+    rostro,
+    cantidad_huellas: int,
+    gestiones: Optional[List[str]] = None,
 ) -> PostulanteResponse:
     return PostulanteResponse(
         id_postulante=postulante.id_postulante,
@@ -39,8 +42,34 @@ def _respuesta_con_biometria(
         tiene_rostro=bool(rostro and rostro.habilitada),
         rostro_registrado=rostro is not None,
         id_rostro=rostro.id_rostro if rostro else None,
-        cantidad_huellas=cantidad_huellas
+        cantidad_huellas=cantidad_huellas,
+        gestiones=gestiones or [],
     )
+
+
+def _gestiones_por_postulante(
+    db: Session, ids: List[int]
+) -> dict:
+    """Gestiones de cada postulante en una sola consulta (sin N+1)."""
+    if not ids:
+        return {}
+    filas = db.query(
+        Inscripcion.id_postulante, Gestion.nombre
+    ).join(
+        Gestion, Gestion.id_gestion == Inscripcion.id_gestion
+    ).filter(
+        Inscripcion.id_postulante.in_(ids)
+    ).order_by(
+        Gestion.anio.desc(), Gestion.id_gestion.desc()
+    ).all()
+    resultado = {}
+    for id_postulante, nombre in filas:
+        if not nombre:
+            continue
+        lista = resultado.setdefault(id_postulante, [])
+        if nombre not in lista:
+            lista.append(nombre)
+    return resultado
 
 
 def _postulante_response(db: Session, postulante: Postulante) -> PostulanteResponse:
@@ -50,13 +79,19 @@ def _postulante_response(db: Session, postulante: Postulante) -> PostulanteRespo
     cantidad_huellas = db.query(Huella).filter(
         Huella.id_postulante == postulante.id_postulante
     ).count()
-    return _respuesta_con_biometria(postulante, rostro, cantidad_huellas)
+    gestiones = _gestiones_por_postulante(db, [postulante.id_postulante])
+    return _respuesta_con_biometria(
+        postulante,
+        rostro,
+        cantidad_huellas,
+        gestiones.get(postulante.id_postulante, []),
+    )
 
 
 def _postulantes_response_bulk(
     db: Session, postulantes: List[Postulante]
 ) -> List[PostulanteResponse]:
-    """Igual que _postulante_response pero en 2 consultas (no 2 por fila).
+    """Igual que _postulante_response pero con consultas en bloque.
 
     Con 1000+ postulantes el N+1 tardaba segundos en abrir el panel.
     """
@@ -78,9 +113,13 @@ def _postulantes_response_bulk(
     ).filter(
         Huella.id_postulante.in_(ids)
     ).group_by(Huella.id_postulante).all())
+    gestiones = _gestiones_por_postulante(db, ids)
     return [
         _respuesta_con_biometria(
-            p, ultimo.get(p.id_postulante), int(conteos.get(p.id_postulante, 0))
+            p,
+            ultimo.get(p.id_postulante),
+            int(conteos.get(p.id_postulante, 0)),
+            gestiones.get(p.id_postulante, []),
         )
         for p in postulantes
     ]

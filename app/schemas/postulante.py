@@ -1,6 +1,6 @@
 from datetime import datetime, date
-from typing import Optional
-from pydantic import BaseModel, ConfigDict
+from typing import List, Optional
+from pydantic import BaseModel, ConfigDict, Field
 
 class PostulanteBase(BaseModel):
     ci: str
@@ -44,6 +44,9 @@ class PostulanteResponse(BaseModel):
     rostro_registrado: bool = False
     id_rostro: Optional[int] = None
     cantidad_huellas: int = 0
+    # Gestiones donde el postulante tiene al menos una inscripción, de la más
+    # reciente a la más antigua y sin repetir.
+    gestiones: List[str] = Field(default_factory=list)
 
     model_config = ConfigDict(from_attributes=True)
 
