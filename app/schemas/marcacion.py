@@ -37,6 +37,7 @@ class PostulanteReporteItem(BaseModel):
     ci: str
     nombres: str
     apellidos: str
+    bloque: str
     aula: str
     numero_asiento: int
     hora_ingreso: Optional[datetime] = None
@@ -46,6 +47,7 @@ class PostulanteReporteItem(BaseModel):
 class ReporteAsistenciaOut(BaseModel):
     id_examen: int
     materia: str
+    carrera: str
     total_asistentes: int
     total_ausentes: int
     asistentes: List[PostulanteReporteItem]

@@ -2,14 +2,14 @@ import io
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
+from openpyxl.styles import Font
 import pandas as pd
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import landscape, letter
 from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.lib.units import inch
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
-from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy.orm import Session, joinedload
 
 from app.core.database import get_db
 from app.api.deps import get_current_user
@@ -17,11 +17,32 @@ from app.models.usuario import Usuario
 from app.models.academico import Examen
 from app.models.asignacion import Asignacion, Inscripcion
 from app.models.postulante import Postulante
-from app.models.infraestructura import Aula, Asiento
+from app.models.infraestructura import Aula, Piso
 from app.models.marcacion import RegistroIngreso, ResultadoMarcacion
 from app.schemas.marcacion import ReporteAsistenciaOut, PostulanteReporteItem
 
 router = APIRouter(prefix="/reportes", tags=["Reportes de Asistencia"])
+
+FILTROS_REPORTE = {
+    "todos": "Todos los postulantes",
+    "asistentes": "Solo asistentes",
+    "ausentes": "Solo ausentes",
+}
+
+
+def _normalizar_filtro(filtro: Optional[str]) -> str:
+    valor = (filtro or "todos").strip().lower()
+    return valor if valor in FILTROS_REPORTE else "todos"
+
+
+def _aplicar_filtro_reporte(reporte: ReporteAsistenciaOut, filtro: Optional[str]) -> ReporteAsistenciaOut:
+    filtro = _normalizar_filtro(filtro)
+    if filtro == "asistentes":
+        return reporte.model_copy(update={"ausentes": []})
+    if filtro == "ausentes":
+        return reporte.model_copy(update={"asistentes": []})
+    return reporte
+
 
 @router.get("/examen/{id_examen}", response_model=ReporteAsistenciaOut)
 def generar_reporte_asistencia_examen(
@@ -34,36 +55,53 @@ def generar_reporte_asistencia_examen(
     if not examen:
         raise HTTPException(status_code=404, detail="Examen no encontrado")
 
-    inscripciones = db.query(Inscripcion).filter(
+    inscripciones = db.query(Inscripcion, Postulante).join(
+        Postulante, Postulante.id_postulante == Inscripcion.id_postulante
+    ).filter(
         Inscripcion.id_gestion == examen.id_gestion,
         Inscripcion.id_carrera == examen.id_carrera,
         Inscripcion.estado == "HABILITADO"
     ).all()
 
+    ids_inscripcion = [inscripcion.id_inscripcion for inscripcion, _ in inscripciones]
+    asignacion_por_inscripcion = {}
+    if ids_inscripcion:
+        for asignacion in db.query(Asignacion).options(
+            joinedload(Asignacion.aula).joinedload(Aula.piso).joinedload(Piso.bloque),
+            joinedload(Asignacion.asiento),
+        ).filter(
+            Asignacion.id_inscripcion.in_(ids_inscripcion),
+            Asignacion.id_examen == id_examen
+        ).all():
+            asignacion_por_inscripcion.setdefault(asignacion.id_inscripcion, asignacion)
+
+    primer_ingreso_por_inscripcion = {}
+    if ids_inscripcion:
+        for ingreso in db.query(RegistroIngreso).filter(
+            RegistroIngreso.id_examen == id_examen,
+            RegistroIngreso.id_inscripcion.in_(ids_inscripcion),
+            RegistroIngreso.resultado == ResultadoMarcacion.ACEPTADO
+        ).order_by(RegistroIngreso.fecha_hora.asc()).all():
+            primer_ingreso_por_inscripcion.setdefault(ingreso.id_inscripcion, ingreso)
+
     asistentes = []
     ausentes = []
 
-    for inscripcion in inscripciones:
-        postulante = db.query(Postulante).filter(Postulante.id_postulante == inscripcion.id_postulante).first()
-        asignacion = db.query(Asignacion).filter(
-            Asignacion.id_inscripcion == inscripcion.id_inscripcion,
-            Asignacion.id_examen == id_examen
-        ).first()
+    for inscripcion, postulante in inscripciones:
+        asignacion = asignacion_por_inscripcion.get(inscripcion.id_inscripcion)
         if id_aula and (not asignacion or asignacion.id_aula != id_aula):
             continue
-        aula = db.query(Aula).filter(Aula.id_aula == asignacion.id_aula).first() if asignacion else None
-        asiento = db.query(Asiento).filter(Asiento.id_asiento == asignacion.id_asiento).first() if asignacion else None
+        aula = asignacion.aula if asignacion else None
+        asiento = asignacion.asiento if asignacion else None
+        bloque = aula.piso.bloque if aula and aula.piso else None
 
-        primer_ingreso = db.query(RegistroIngreso).filter(
-            RegistroIngreso.id_examen == id_examen,
-            RegistroIngreso.id_inscripcion == inscripcion.id_inscripcion,
-            RegistroIngreso.resultado == ResultadoMarcacion.ACEPTADO
-        ).order_by(RegistroIngreso.fecha_hora.asc()).first()
+        primer_ingreso = primer_ingreso_por_inscripcion.get(inscripcion.id_inscripcion)
 
         item = PostulanteReporteItem(
             ci=postulante.ci,
             nombres=postulante.nombres,
             apellidos=postulante.apellidos,
+            bloque=bloque.nombre if bloque else "Sin asignar",
             aula=aula.nombre if aula else "Sin asignar",
             numero_asiento=asiento.numero_asiento if asiento else 0,
             hora_ingreso=primer_ingreso.fecha_hora if primer_ingreso else None,
@@ -79,6 +117,7 @@ def generar_reporte_asistencia_examen(
     return ReporteAsistenciaOut(
         id_examen=examen.id_examen,
         materia=examen.materia,
+        carrera=examen.carrera.nombre if examen.carrera else "Sin carrera",
         total_asistentes=len(asistentes),
         total_ausentes=len(ausentes),
         asistentes=asistentes,
@@ -90,10 +129,14 @@ def generar_reporte_asistencia_examen(
 def exportar_reporte_asistencia_excel(
     id_examen: int,
     id_aula: Optional[int] = None,
+    filtro: str = "todos",
     db: Session = Depends(get_db),
     _: Usuario = Depends(get_current_user)
 ):
-    reporte = generar_reporte_asistencia_examen(id_examen, id_aula, db, _)
+    reporte = _aplicar_filtro_reporte(
+        generar_reporte_asistencia_examen(id_examen, id_aula, db, _),
+        filtro
+    )
     filas = []
     for estado, personas in (("ASISTENTE", reporte.asistentes), ("AUSENTE", reporte.ausentes)):
         for persona in personas:
@@ -102,6 +145,7 @@ def exportar_reporte_asistencia_excel(
                 "CI": persona.ci,
                 "Nombres": persona.nombres,
                 "Apellidos": persona.apellidos,
+                "Bloque": persona.bloque,
                 "Aula": persona.aula,
                 "Asiento": persona.numero_asiento,
                 "Hora ingreso": persona.hora_ingreso,
@@ -109,7 +153,15 @@ def exportar_reporte_asistencia_excel(
                 "Score": persona.score
             })
     contenido = io.BytesIO()
-    pd.DataFrame(filas).to_excel(contenido, index=False, engine="openpyxl")
+    with pd.ExcelWriter(contenido, engine="openpyxl") as writer:
+        pd.DataFrame(filas).to_excel(
+            writer, index=False, sheet_name="Asistencia", startrow=2
+        )
+        hoja = writer.sheets["Asistencia"]
+        hoja["A1"] = f"Reporte de asistencia: {reporte.materia}"
+        hoja["A2"] = f"Carrera: {reporte.carrera}"
+        hoja["A1"].font = Font(bold=True, size=13)
+        hoja["A2"].font = Font(bold=True, size=11)
     contenido.seek(0)
     return StreamingResponse(
         contenido,
@@ -122,10 +174,14 @@ def exportar_reporte_asistencia_excel(
 def exportar_reporte_asistencia_pdf(
     id_examen: int,
     id_aula: Optional[int] = None,
+    filtro: str = "todos",
     db: Session = Depends(get_db),
     _: Usuario = Depends(get_current_user)
 ):
-    reporte = generar_reporte_asistencia_examen(id_examen, id_aula, db, _)
+    reporte = _aplicar_filtro_reporte(
+        generar_reporte_asistencia_examen(id_examen, id_aula, db, _),
+        filtro
+    )
     contenido = io.BytesIO()
     documento = SimpleDocTemplate(
         contenido,
@@ -136,15 +192,18 @@ def exportar_reporte_asistencia_pdf(
         bottomMargin=0.35 * inch
     )
     estilos = getSampleStyleSheet()
+    etiqueta_filtro = FILTROS_REPORTE[_normalizar_filtro(filtro)]
     elementos = [
         Paragraph(f"Reporte de asistencia: {reporte.materia}", estilos["Title"]),
+        Paragraph(f"Carrera: {reporte.carrera}", estilos["Heading3"]),
         Paragraph(
             f"Asistentes: {reporte.total_asistentes} | Ausentes: {reporte.total_ausentes}",
             estilos["Normal"]
         ),
+        Paragraph(f"Mostrando: {etiqueta_filtro}", estilos["Normal"]),
         Spacer(1, 12)
     ]
-    filas = [["Estado", "CI", "Nombres", "Apellidos", "Aula", "Asiento", "Hora", "Método"]]
+    filas = [["Estado", "CI", "Nombres", "Apellidos", "Bloque", "Aula", "Asiento", "Hora", "Método"]]
     for estado, personas in (("ASISTENTE", reporte.asistentes), ("AUSENTE", reporte.ausentes)):
         for persona in personas:
             filas.append([
@@ -152,6 +211,7 @@ def exportar_reporte_asistencia_pdf(
                 persona.ci,
                 persona.nombres,
                 persona.apellidos,
+                persona.bloque,
                 persona.aula,
                 str(persona.numero_asiento),
                 str(persona.hora_ingreso or ""),

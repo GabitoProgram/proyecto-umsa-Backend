@@ -2,7 +2,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 from pydantic import BaseModel, Field
 from sqlalchemy import distinct, func
 
@@ -11,7 +11,7 @@ from app.api.deps import get_current_user, require_app_key, registrar_auditoria
 from app.models.usuario import Usuario, RolUsuario
 from app.models.academico import Carrera, Examen
 from app.models.asignacion import Asignacion, Inscripcion
-from app.models.infraestructura import Aula, Asiento
+from app.models.infraestructura import Aula, Asiento, Piso
 from app.models.postulante import Postulante
 from app.models.biometria import Huella, Rostro
 from app.models.marcacion import RegistroIngreso, ResultadoMarcacion
@@ -38,18 +38,48 @@ def listar_postulantes_examen(
         Inscripcion.id_gestion == examen.id_gestion,
         Inscripcion.id_carrera == examen.id_carrera
     ).all()
+    if not inscritos:
+        return []
+
+    ids_postulante = [postulante.id_postulante for postulante, _ in inscritos]
+    ids_inscripcion = [inscripcion.id_inscripcion for _, inscripcion in inscritos]
+
+    huellas_por_postulante = {}
+    for huella in db.query(
+        Huella.id_huella,
+        Huella.id_postulante,
+        Huella.tipo_dedo,
+        Huella.habilitada,
+    ).filter(
+        Huella.id_postulante.in_(ids_postulante)
+    ).order_by(Huella.id_postulante, Huella.tipo_dedo).all():
+        huellas_por_postulante.setdefault(huella.id_postulante, []).append(huella)
+
+    rostro_por_postulante = {}
+    for rostro in db.query(
+        Rostro.id_rostro,
+        Rostro.id_postulante,
+        Rostro.habilitada,
+    ).filter(
+        Rostro.id_postulante.in_(ids_postulante)
+    ).order_by(Rostro.id_postulante, Rostro.fecha_registro.desc()).all():
+        rostro_por_postulante.setdefault(rostro.id_postulante, rostro)
+
+    asignacion_por_inscripcion = {}
+    for asignacion in db.query(Asignacion).options(
+        joinedload(Asignacion.aula).joinedload(Aula.piso).joinedload(Piso.bloque),
+        joinedload(Asignacion.asiento),
+    ).filter(
+        Asignacion.id_inscripcion.in_(ids_inscripcion),
+        Asignacion.id_examen == id_examen
+    ).all():
+        asignacion_por_inscripcion.setdefault(asignacion.id_inscripcion, asignacion)
+
     resultado = []
     for postulante, inscripcion in inscritos:
-        huellas = db.query(Huella).filter(
-            Huella.id_postulante == postulante.id_postulante
-        ).order_by(Huella.tipo_dedo).all()
-        rostro = db.query(Rostro).filter(
-            Rostro.id_postulante == postulante.id_postulante
-        ).order_by(Rostro.fecha_registro.desc()).first()
-        asignacion = db.query(Asignacion).filter(
-            Asignacion.id_inscripcion == inscripcion.id_inscripcion,
-            Asignacion.id_examen == id_examen
-        ).first()
+        huellas = huellas_por_postulante.get(postulante.id_postulante, [])
+        rostro = rostro_por_postulante.get(postulante.id_postulante)
+        asignacion = asignacion_por_inscripcion.get(inscripcion.id_inscripcion)
         aula = asignacion.aula if asignacion else None
         piso = aula.piso if aula else None
         bloque = piso.bloque if piso else None
