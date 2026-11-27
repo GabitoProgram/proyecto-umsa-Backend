@@ -27,7 +27,7 @@ class Piso(Base):
     __tablename__ = "pisos"
     __table_args__ = (
         UniqueConstraint("id_bloque", "numero", name="uq_pisos_bloque_numero"),
-        CheckConstraint("numero >= 0", name="pisos_numero_check"),
+        CheckConstraint("numero >= -2", name="pisos_numero_check"),
     )
 
     id_piso = Column(Integer, primary_key=True, index=True)
