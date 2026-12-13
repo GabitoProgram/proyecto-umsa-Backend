@@ -1,12 +1,13 @@
 import io
 from typing import Optional
+from xml.sax.saxutils import escape
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import StreamingResponse
 from openpyxl.styles import Font
 import pandas as pd
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import landscape, letter
-from reportlab.lib.styles import getSampleStyleSheet
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import inch
 from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
 from sqlalchemy.orm import Session, joinedload
@@ -101,6 +102,7 @@ def generar_reporte_asistencia_examen(
             ci=postulante.ci,
             nombres=postulante.nombres,
             apellidos=postulante.apellidos,
+            paterno=postulante.paterno, materno=postulante.materno,
             bloque=bloque.nombre if bloque else "Sin asignar",
             aula=aula.nombre if aula else "Sin asignar",
             numero_asiento=asiento.numero_asiento if asiento else 0,
@@ -144,7 +146,8 @@ def exportar_reporte_asistencia_excel(
                 "Estado": estado,
                 "CI": persona.ci,
                 "Nombres": persona.nombres,
-                "Apellidos": persona.apellidos,
+                "Paterno": persona.paterno,
+                "Materno": persona.materno,
                 "Bloque": persona.bloque,
                 "Aula": persona.aula,
                 "Asiento": persona.numero_asiento,
@@ -203,21 +206,24 @@ def exportar_reporte_asistencia_pdf(
         Paragraph(f"Mostrando: {etiqueta_filtro}", estilos["Normal"]),
         Spacer(1, 12)
     ]
-    filas = [["Estado", "CI", "Nombres", "Apellidos", "Bloque", "Aula", "Asiento", "Hora", "Método"]]
+    celda = ParagraphStyle("CeldaAsistencia", fontSize=8, leading=10, splitLongWords=True)
+    filas = [["Estado", "CI", "Nombres", "Paterno", "Materno", "Bloque", "Aula", "Asiento", "Hora", "Método"]]
     for estado, personas in (("ASISTENTE", reporte.asistentes), ("AUSENTE", reporte.ausentes)):
         for persona in personas:
-            filas.append([
+            valores = [
                 estado,
                 persona.ci,
                 persona.nombres,
-                persona.apellidos,
+                persona.paterno, persona.materno,
                 persona.bloque,
                 persona.aula,
                 str(persona.numero_asiento),
                 str(persona.hora_ingreso or ""),
                 persona.metodo.value if persona.metodo else ""
-            ])
-    tabla = Table(filas, repeatRows=1)
+            ]
+            filas.append([Paragraph(escape(str(v)) if v is not None else "", celda) for v in valores])
+    # Porcentajes del espacio real del marco, ya descontados sus márgenes internos.
+    tabla = Table(filas, colWidths=["9%", "9%", "13%", "11%", "11%", "12%", "13%", "7%", "8%", "7%"], repeatRows=1)
     tabla.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0F2C59")),
         ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),

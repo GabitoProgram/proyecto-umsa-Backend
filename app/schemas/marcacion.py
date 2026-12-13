@@ -37,6 +37,8 @@ class PostulanteReporteItem(BaseModel):
     ci: str
     nombres: str
     apellidos: str
+    paterno: str
+    materno: str
     bloque: str
     aula: str
     numero_asiento: int

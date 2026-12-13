@@ -14,6 +14,7 @@ fila sale de la columna «programa».
 """
 
 import io
+import re
 import unicodedata
 from datetime import date, datetime, timedelta
 from difflib import SequenceMatcher
@@ -27,12 +28,13 @@ _EXTENSIONES_CSV = (".csv", ".txt", ".tsv")
 # acentos, sin espacios y en minúsculas, igual que `normalizar()`.
 ALIAS = {
     # documento de identidad (en el Excel esta columna se llama «dip»)
-    "ci": "ci", "dip": "ci", "dni": "ci", "cedula": "ci",
+    "ci": "ci", "dip": "ci", "dni": "ci", "cedula": "ci", "carnet": "ci",
+    "cianterior": "ci_anterior", "carnetanterior": "ci_anterior",
     "documento": "ci", "documentoidentidad": "ci", "numerodocumento": "ci",
     # nombres y apellidos
     "nombres": "nombres", "nombre": "nombres", "nombrescompletos": "nombres",
     "apellidosynombres": "nombres",
-    "paterno": "paterno", "apellidopaterno": "paterno", "apellidos": "paterno",
+    "paterno": "paterno", "apellidopaterno": "paterno", "apellidos": "apellidos",
     "materno": "materno", "apellidomaterno": "materno",
     # datos personales
     "genero": "genero", "sexo": "genero",
@@ -72,12 +74,23 @@ def _mejor_candidato(clave: str, ocupados: set):
     """Columna parecida a alguna conocida, descartando campos ya tomados."""
     mejor, mejor_ratio = None, 0.0
     for alias, campo in ALIAS.items():
-        if campo in ocupados:
+        if campo in ocupados or campo == "ci_anterior":
             continue
         ratio = SequenceMatcher(None, clave, alias).ratio()
         if ratio > mejor_ratio:
             mejor, mejor_ratio = campo, ratio
     return mejor if mejor_ratio >= UMBRAL_APROXIMADO else None
+
+
+def ci_importacion(valor):
+    """Quita etiquetas y expedición conocidas, preservando ceros y complementos."""
+    texto = re.sub(r'^C\s*\.?\s*I\s*\.?\s*:?\s*(?=\d)', '', valor.strip(), flags=re.I)
+    patron = r'(\d+(?:-[A-Z0-9]+?)?)(?:\s*(?:LP|CB|SC|OR|PT|CH|TJ|BE|PD))?'
+    # Un complemento alfanumérico no debe confundirse con la expedición.
+    if '-' in texto:
+        patron = r'(\d+-[A-Z0-9]+)(?:\s+(?:LP|CB|SC|OR|PT|CH|TJ|BE|PD))?'
+    m = re.fullmatch(patron, texto, re.I)
+    return m.group(1).upper() if m else texto
 
 
 def detectar_columnas(columnas) -> dict:
@@ -217,15 +230,7 @@ def _leer_dataframe(contenido: bytes, nombre: str = ""):
     raise ValueError("No se reconocieron los encabezados del archivo.")
 
 
-def leer_postulantes(contenido: bytes, nombre_archivo: str = ""):
-    """Devuelve ``(filas, columnas_detectadas)``.
-
-    Acepta Excel (``.xlsx``/``.xls``) y CSV. Cada fila es un dict con
-    ``ci``, ``nombres``, ``apellidos``, ``genero``, ``fecha_nacimiento``,
-    ``telefono``, ``correo``, ``direccion`` y ``programa`` (la carrera, en
-    texto tal como viene en el archivo).
-    """
-    df, columnas = _leer_dataframe(contenido, nombre_archivo)
+def _filas_postulantes(df, columnas):
     filas = []
     for _, fila in df.iterrows():
         datos = {}
@@ -237,10 +242,51 @@ def leer_postulantes(contenido: bytes, nombre_archivo: str = ""):
                 datos[campo] = _como_genero(valor)
             else:
                 datos[campo] = _como_texto(valor)
-        # El Excel trae paterno y materno por separado; la app usa un solo campo.
-        datos["apellidos"] = " ".join(
-            parte for parte in (datos.get("paterno", ""), datos.get("materno", "")) if parte
-        ).strip()
         if datos.get("ci") and datos.get("nombres"):
+            if not (datos.get("paterno") or datos.get("materno")):
+                raise ValueError("Indique PATERNO y/o MATERNO en columnas separadas para cada postulante")
             filas.append(datos)
-    return filas, columnas
+    return filas
+
+
+def leer_postulantes(contenido: bytes, nombre_archivo: str = ""):
+    """Consolida todas las hojas antes de sincronizar las carreras por CI."""
+    if nombre_archivo.lower().endswith(_EXTENSIONES_CSV):
+        df, columnas = _leer_dataframe(contenido, nombre_archivo)
+        return _filas_postulantes(df, columnas), columnas
+    try:
+        libro = pd.ExcelFile(io.BytesIO(contenido))
+    except ValueError:
+        df, columnas = _leer_dataframe(contenido, nombre_archivo)
+        return _filas_postulantes(df, columnas), columnas
+
+    inscripciones = {}
+    identidades = {}
+    detectadas = {}
+    with libro:
+        for hoja in libro.sheet_names:
+            tabla = libro.parse(hoja, header=None, dtype=object)
+            for indice, cabecera in tabla.head(10).iterrows():
+                columnas = detectar_columnas([v for v in cabecera if pd.notna(v)])
+                if not {'ci', 'nombres'} <= set(columnas.values()):
+                    continue
+                df = tabla.iloc[indice + 1:].copy()
+                df.columns = cabecera
+                for datos in _filas_postulantes(df, columnas):
+                    ci = ci_importacion(datos['ci'])
+                    identidad = identidades.setdefault(ci, {})
+                    for campo in ('nombres', 'paterno', 'materno', 'ci_anterior'):
+                        valor = datos.get(campo)
+                        if valor:
+                            clave = normalizar(valor)
+                            if identidad.setdefault(campo, clave) != clave:
+                                raise ValueError(f"Hoja «{hoja}», CI {ci}: hay valores distintos de {campo}. Revise el archivo.")
+                    entrada = inscripciones.setdefault((ci, normalizar(datos.get('programa'))), {})
+                    for campo, valor in datos.items():
+                        if valor and not entrada.get(campo):
+                            entrada[campo] = valor
+                detectadas.update(columnas)
+                break
+    if not detectadas:
+        raise ValueError('Ninguna hoja contiene los encabezados de carnet y nombres.')
+    return list(inscripciones.values()), detectadas

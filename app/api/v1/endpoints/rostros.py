@@ -63,7 +63,8 @@ def registrar_rostro(
     if embedding is None:
         raise HTTPException(status_code=400, detail="No se detectó ningún rostro en la imagen")
 
-    # El administrador debe habilitar el rostro antes del examen.
+    # Serializar capturas simultáneas: sólo el último rostro queda activo.
+    db.query(Postulante.id_postulante).filter(Postulante.id_postulante == id_postulante).with_for_update().one()
     db.query(Rostro).filter(Rostro.id_postulante == id_postulante).update({"habilitada": False})
 
     # Guardar nuevo rostro activo
@@ -71,9 +72,11 @@ def registrar_rostro(
         id_postulante=id_postulante,
         embedding=embedding,
         imagen_captura=contents,
-        habilitada=False
+        habilitada=True,
+        habilitada_por=admin.id_usuario,
     )
     db.add(nuevo_rostro)
+    db.flush()
 
     actualizar_estado_biometria(db, postulante)
 
@@ -127,7 +130,7 @@ def registrar_huella(
     id_postulante: int,
     tipo_dedo: int,
     file: UploadFile = File(...),
-    habilitada: bool = Form(False),
+    habilitada: Optional[bool] = Form(None),
     db: Session = Depends(get_db),
     admin: Usuario = Depends(get_current_user)
 ):
@@ -137,7 +140,7 @@ def registrar_huella(
     
     if not 1 <= tipo_dedo <= 10:
         raise HTTPException(status_code=422, detail="tipo_dedo debe estar entre 1 y 10")
-    postulante = db.query(Postulante).filter(Postulante.id_postulante == id_postulante).first()
+    postulante = db.query(Postulante).filter(Postulante.id_postulante == id_postulante).with_for_update().first()
     if not postulante:
         raise HTTPException(status_code=404, detail="Postulante no encontrado")
     contenido = file.file.read()
@@ -152,10 +155,12 @@ def registrar_huella(
     if huella:
         logger.info("Actualizando huella existente id_huella=%s", huella.id_huella)
         huella.plantilla_biometrica = contenido
-        huella.habilitada = habilitada
-        huella.habilitada_por = admin.id_usuario if habilitada else None
+        if habilitada is not None:
+            huella.habilitada = habilitada
+            huella.habilitada_por = admin.id_usuario if habilitada else None
     else:
         logger.info("Creando nueva huella para id_postulante=%s, tipo_dedo=%s", id_postulante, tipo_dedo)
+        habilitada = db.query(Huella.id_huella).filter(Huella.id_postulante == id_postulante).count() < 2
         huella = Huella(
             id_postulante=id_postulante,
             tipo_dedo=tipo_dedo,
@@ -165,6 +170,7 @@ def registrar_huella(
         )
         db.add(huella)
 
+    db.flush()
     actualizar_estado_biometria(db, postulante)
     db.commit()
     db.refresh(huella)
@@ -343,6 +349,7 @@ def identificar_rostro(
             "ci": postulante.ci,
             "nombres": postulante.nombres,
             "apellidos": postulante.apellidos,
+            "paterno": postulante.paterno, "materno": postulante.materno,
             "score": round(mejor_score, 4),
             "estado_biometria": postulante.estado_biometria
         }

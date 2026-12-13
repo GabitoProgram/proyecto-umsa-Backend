@@ -3,6 +3,8 @@ from datetime import datetime
 from sqlalchemy import Column, Integer, String, Date, DateTime
 from sqlalchemy.dialects.postgresql import ENUM as PG_ENUM
 from sqlalchemy.orm import relationship
+from sqlalchemy.ext.hybrid import hybrid_property
+from sqlalchemy import func
 from app.core.database import Base
 
 class EstadoBiometria(str, enum.Enum):
@@ -20,7 +22,16 @@ class Postulante(Base):
     id_postulante = Column(Integer, primary_key=True, index=True)
     ci = Column(String, unique=True, index=True, nullable=False)
     nombres = Column(String, nullable=False)
-    apellidos = Column(String, nullable=False)
+    paterno = Column(String, nullable=False, default="")
+    materno = Column(String, nullable=False, default="")
+
+    @hybrid_property
+    def apellidos(self):
+        return " ".join(filter(None, (self.paterno, self.materno)))
+
+    @apellidos.expression
+    def apellidos(cls):
+        return func.trim(cls.paterno + " " + cls.materno)
     genero = Column(String, nullable=True)
     fecha_nacimiento = Column(Date, nullable=True)
     telefono = Column(String, nullable=True)

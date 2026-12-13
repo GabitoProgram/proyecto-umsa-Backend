@@ -617,7 +617,27 @@ def arbol_infraestructura(
     }
 
 
+# Importación de la nómina de ambientes
+from fastapi import File, UploadFile
+from zipfile import BadZipFile
+from app.services.importar_ambientes import leer_ambientes, importar_ambientes
+
 # AULAS Y ASIENTOS
+@router.post("/aulas/importar-excel")
+def importar_aulas_excel(file: UploadFile = File(...), db: Session = Depends(get_db),
+                         admin: Usuario = Depends(require_super_admin)):
+    try:
+        resultado = importar_ambientes(db, leer_ambientes(file.file.read()))
+        db.commit()
+        return resultado
+    except (ValueError, BadZipFile) as error:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    except IntegrityError as error:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="La infraestructura tiene un conflicto de datos.") from error
+
+
 @router.post("/aulas", response_model=AulaOut)
 def crear_aula(payload: AulaCreate, db: Session = Depends(get_db), admin: Usuario = Depends(get_current_user)):
     if payload.id_piso is None:

@@ -1,4 +1,8 @@
 import random
+import json
+from zipfile import BadZipFile
+from fastapi import File, Form, UploadFile
+from app.services.importar_asientos import planificar
 from datetime import datetime
 from typing import List, Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Query
@@ -15,6 +19,25 @@ from app.models.marcacion import RegistroIngreso
 from app.schemas.asignacion import AsignacionAulaIn, AsignacionManualIn, AsignacionOut
 
 router = APIRouter(prefix="/asignaciones", tags=["Asignaciones y Sorteo de Asientos"])
+
+
+@router.post('/gestion/{id_gestion}/importar')
+def importar_asientos(id_gestion: int, medicina: Optional[UploadFile] = File(None),
+                      varias: Optional[UploadFile] = File(None), examenes: str = Form('{}'),
+                      aplicar: bool = Form(False), db: Session = Depends(get_db),
+                      admin: Usuario = Depends(require_super_admin)):
+    try:
+        archivos = [(f.file.read(), med) for f, med in ((medicina, True), (varias, False)) if f]
+        seleccion = json.loads(examenes)
+        if not archivos or not isinstance(seleccion, dict):
+            raise ValueError('Seleccione al menos un archivo y los exámenes correspondientes.')
+        resultado = planificar(db, id_gestion, archivos, seleccion, aplicar, admin.id_usuario)
+        if aplicar:
+            db.commit()
+        return resultado
+    except (BadZipFile, ValueError) as exc:
+        db.rollback()
+        raise HTTPException(400, detail=str(exc)) from exc
 
 
 def _etiqueta_piso(piso: Piso | None) -> str | None:

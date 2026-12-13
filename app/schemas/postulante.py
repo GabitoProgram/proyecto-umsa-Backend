@@ -1,11 +1,12 @@
 from datetime import datetime, date
 from typing import List, Optional
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 class PostulanteBase(BaseModel):
     ci: str
     nombres: str
-    apellidos: str
+    paterno: str = ""
+    materno: str = ""
     genero: Optional[str] = None
     telefono: Optional[str] = None
     correo: Optional[str] = None
@@ -13,12 +14,18 @@ class PostulanteBase(BaseModel):
     fecha_nacimiento: Optional[date] = None
 
 class PostulanteCreate(PostulanteBase):
-    pass
+    @model_validator(mode="after")
+    def validar_apellidos(self):
+        if not (self.paterno.strip() or self.materno.strip()):
+            raise ValueError("Indique al menos un apellido (paterno o materno)")
+        return self
 
 
 class PostulanteUpdate(BaseModel):
     nombres: Optional[str] = None
-    apellidos: Optional[str] = None
+    paterno: Optional[str] = None
+    materno: Optional[str] = None
+    model_config = ConfigDict(extra="forbid")
     genero: Optional[str] = None
     telefono: Optional[str] = None
     correo: Optional[str] = None
@@ -30,6 +37,8 @@ class PostulanteResponse(BaseModel):
     ci: str
     nombres: str
     apellidos: str
+    paterno: str
+    materno: str
     genero: Optional[str] = None
     telefono: Optional[str] = None
     correo: Optional[str] = None

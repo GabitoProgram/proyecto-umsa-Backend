@@ -47,6 +47,8 @@ class PostulanteGestionOut(BaseModel):
     nombre_completo: str
     nombres: str = ""
     apellidos: str = ""
+    paterno: str = ""
+    materno: str = ""
     # Datos de contacto: el diálogo de edición los necesita completos. Antes
     # este endpoint no los devolvía y el formulario los mostraba vacíos.
     genero: Optional[str] = None
@@ -67,13 +69,17 @@ class PostulanteGestionOut(BaseModel):
 def listar_postulantes_gestion(
     id_gestion: int,
     db: Session = Depends(get_db),
-    _: Usuario = Depends(get_current_user)
+    _: Usuario = Depends(get_current_user),
+    id_postulante: Optional[int] = None,
 ):
     filas = db.query(Inscripcion, Postulante, Carrera).join(
         Postulante, Postulante.id_postulante == Inscripcion.id_postulante
     ).join(
         Carrera, Carrera.id_carrera == Inscripcion.id_carrera
-    ).filter(Inscripcion.id_gestion == id_gestion).order_by(
+    ).filter(Inscripcion.id_gestion == id_gestion)
+    if id_postulante is not None:
+        filas = filas.filter(Inscripcion.id_postulante == id_postulante)
+    filas = filas.order_by(
         Postulante.apellidos, Postulante.nombres
     ).all()
     agrupados = {}
@@ -84,6 +90,7 @@ def listar_postulantes_gestion(
             "nombre_completo": f"{postulante.nombres} {postulante.apellidos}",
             "nombres": postulante.nombres or "",
             "apellidos": postulante.apellidos or "",
+            "paterno": postulante.paterno, "materno": postulante.materno,
             "genero": postulante.genero,
             "fecha_nacimiento": postulante.fecha_nacimiento,
             "telefono": postulante.telefono,
@@ -101,7 +108,7 @@ def listar_postulantes_gestion(
     if ids:
         # Dos consultas en bloque (no una por postulante) para soportar
         # gestiones de 5000+ inscritos sin que la pantalla se vuelva lenta.
-        rostros = db.query(Rostro).filter(
+        rostros = db.query(Rostro.id_postulante, Rostro.id_rostro, Rostro.habilitada).filter(
             Rostro.id_postulante.in_(ids)
         ).order_by(
             Rostro.id_postulante,

@@ -31,6 +31,7 @@ def _respuesta_con_biometria(
         ci=postulante.ci,
         nombres=postulante.nombres,
         apellidos=postulante.apellidos,
+        paterno=postulante.paterno, materno=postulante.materno,
         genero=postulante.genero,
         telefono=postulante.telefono,
         correo=postulante.correo,
@@ -175,7 +176,7 @@ def crear_postulante(
     nuevo = Postulante(
         ci=ci_limpio,
         nombres=payload.nombres.strip(),
-        apellidos=payload.apellidos.strip(),
+        paterno=payload.paterno.strip(), materno=payload.materno.strip(),
         genero=payload.genero,
         telefono=payload.telefono,
         correo=payload.correo,
@@ -226,10 +227,13 @@ def actualizar_postulante(
     cambios = payload.model_dump(exclude_unset=True)
     if "nombres" in cambios:
         cambios["nombres"] = cambios["nombres"].strip()
-    if "apellidos" in cambios:
-        cambios["apellidos"] = cambios["apellidos"].strip()
+    for campo in ("paterno", "materno"):
+        if campo in cambios:
+            cambios[campo] = (cambios[campo] or "").strip()
+    if not (cambios.get("paterno", postulante.paterno) or cambios.get("materno", postulante.materno)):
+        raise HTTPException(status_code=422, detail="Indique al menos un apellido")
     for campo, valor in cambios.items():
-        if isinstance(valor, str) and not valor:
+        if campo not in ("paterno", "materno") and isinstance(valor, str) and not valor:
             raise HTTPException(status_code=422, detail=f"El campo {campo} no puede estar vacío")
         setattr(postulante, campo, valor)
     db.commit()
@@ -292,7 +296,7 @@ def _completar_vacios(postulante: Postulante, fila: dict) -> bool:
     Nunca pisa datos cargados a mano ni por una importación anterior.
     """
     relleno = False
-    for campo in ("apellidos", "genero", "fecha_nacimiento", "telefono", "correo", "direccion"):
+    for campo in ("paterno", "materno", "genero", "fecha_nacimiento", "telefono", "correo", "direccion"):
         if getattr(postulante, campo, None) in (None, "") and fila.get(campo):
             setattr(postulante, campo, fila[campo])
             relleno = True
@@ -308,7 +312,8 @@ async def importar_excel_postulantes(
     id_gestion: Optional[int] = Form(None),
     id_carrera: Optional[int] = Form(None),
     db: Session = Depends(get_db),
-    admin: Usuario = Depends(get_current_user)
+    admin: Usuario = Depends(get_current_user),
+    sincronizar_carreras: bool = Form(False),
 ):
     """Carga masiva de postulantes desde un archivo Excel.
 
@@ -341,6 +346,9 @@ async def importar_excel_postulantes(
         )
 
     gestion = db.get(Gestion, id_gestion) if id_gestion else None
+    sincronizar = sincronizar_carreras is True and "programa" in columnas.values()
+    if sincronizar and gestion is None:
+        raise HTTPException(status_code=400, detail="Seleccione una gestión válida para sincronizar.")
     if gestion is None:
         gestion = db.query(Gestion).order_by(Gestion.id_gestion.desc()).first()
     if gestion is None:
@@ -355,6 +363,9 @@ async def importar_excel_postulantes(
     catalogo = {}
     for carrera in db.query(Carrera).all():
         catalogo[normalizar(carrera.nombre)] = carrera
+        clave = normalizar(carrera.nombre)
+        if clave.startswith("tecnologiamedicamencionde"):
+            catalogo[clave.replace("mencionde", "", 1)] = carrera
         if carrera.codigo:
             catalogo[normalizar(carrera.codigo)] = carrera
 
@@ -376,18 +387,35 @@ async def importar_excel_postulantes(
 
     creados = actualizados = sin_carrera = limitados = 0
     inscripciones_nuevas = inscripciones_existentes = 0
+    deseadas = {}
+    retiradas = reactivadas = 0
     avisos = []
 
+    from app.services.importacion_excel import ci_importacion
     try:
+        por_ci = {}
+        for ident, documento in db.query(Postulante.id_postulante, Postulante.ci):
+            por_ci.setdefault(ci_importacion(documento), set()).add(ident)
         for fila in filas:
-            ci = fila["ci"].strip()
-            postulante = db.query(Postulante).filter(Postulante.ci == ci).first()
+            ci = ci_importacion(fila["ci"])
+            anterior = ci_importacion(fila.get("ci_anterior") or "")
+            destino = por_ci.get(ci, set())
+            origen = por_ci.get(anterior, set()) if anterior else destino
+            if len(destino | origen) > 1 or (anterior and not origen and not destino):
+                raise HTTPException(status_code=409, detail=f"Revise el CI {ci}: identificación ambigua o CI anterior inexistente. No se aplicó este archivo.")
+            ids = destino | origen
+            postulante = db.get(Postulante, next(iter(ids))) if ids else None
+            if anterior and not origen and destino:
+                # Reimportación de una corrección ya aplicada: sólo es segura
+                # si la ficha de destino ya coincide con los datos del archivo.
+                if any(fila.get(k) and normalizar(fila[k]) != normalizar(getattr(postulante, k))
+                       for k in ("nombres", "paterno", "materno")):
+                    raise HTTPException(status_code=409, detail=f"CI {ci}: el CI anterior no existe y la ficha de destino no coincide. Revise el archivo.")
             if postulante is None:
                 postulante = Postulante(
                     ci=ci,
                     nombres=fila["nombres"],
-                    # Sin apellidos el campo no nulo rompería la carga entera.
-                    apellidos=fila.get("apellidos") or fila["nombres"],
+                    paterno=fila.get("paterno") or "", materno=fila.get("materno") or "",
                     genero=fila.get("genero"),
                     fecha_nacimiento=fila.get("fecha_nacimiento"),
                     telefono=fila.get("telefono"),
@@ -398,14 +426,35 @@ async def importar_excel_postulantes(
                 )
                 db.add(postulante)
                 db.flush()
+                por_ci[ci] = {postulante.id_postulante}
                 creados += 1
-            elif _completar_vacios(postulante, fila):
-                actualizados += 1
+            else:
+                cambio = False
+                if postulante.ci != ci:
+                    por_ci[ci_importacion(postulante.ci)].discard(postulante.id_postulante)
+                    postulante.ci = ci
+                    por_ci[ci] = {postulante.id_postulante}
+                    cambio = True
+                for campo in ("nombres", "paterno", "materno"):
+                    if fila.get(campo) and fila[campo] != getattr(postulante, campo):
+                        setattr(postulante, campo, fila[campo])
+                        cambio = True
+                if _completar_vacios(postulante, fila) or cambio:
+                    actualizados += 1
 
             carrera = _carrera_de(fila.get("programa") or (carrera_fija.nombre if carrera_fija else ""))
             if carrera is None:
+                if sincronizar:
+                    raise HTTPException(status_code=400, detail=f"Falta la carrera del CI {ci}. No se aplicó el archivo.")
                 sin_carrera += 1
                 avisos.append(f"CI {ci}: sin carrera, no se pudo inscribir.")
+                continue
+
+            if sincronizar:
+                carreras = deseadas.setdefault(postulante.id_postulante, set())
+                carreras.add(carrera.id_carrera)
+                if len(carreras) > MAXIMO_CARRERAS:
+                    raise HTTPException(status_code=400, detail=f"El CI {ci} tiene más de dos carreras en el archivo. Revise sus filas.")
                 continue
 
             ya_inscrita = db.query(Inscripcion).filter(
@@ -440,6 +489,27 @@ async def importar_excel_postulantes(
             db.flush()
             inscripciones_nuevas += 1
 
+        if sincronizar:
+            actuales = {}
+            for ins in db.query(Inscripcion).filter(Inscripcion.id_gestion == gestion.id_gestion,
+                    Inscripcion.id_postulante.in_(deseadas.keys())).all():
+                actuales.setdefault(ins.id_postulante, {})[ins.id_carrera] = ins
+            for ident, vigentes in deseadas.items():
+                por_carrera = actuales.get(ident, {})
+                for cid, ins in por_carrera.items():
+                    if cid not in vigentes and ins.estado != 'RETIRADO':
+                        ins.estado = 'RETIRADO'
+                        retiradas += 1
+                for cid in vigentes:
+                    if cid not in por_carrera:
+                        db.add(Inscripcion(id_postulante=ident, id_gestion=gestion.id_gestion,
+                                           id_carrera=cid, estado='HABILITADO'))
+                        inscripciones_nuevas += 1
+                    elif por_carrera[cid].estado == 'RETIRADO':
+                        por_carrera[cid].estado = 'HABILITADO'
+                        reactivadas += 1
+                    else:
+                        inscripciones_existentes += 1
         db.commit()
     except HTTPException:
         db.rollback()
@@ -450,10 +520,12 @@ async def importar_excel_postulantes(
 
     mensaje = (
         f"Se procesaron {len(filas)} filas: {creados} postulantes nuevos, "
-        f"{actualizados} completados y {inscripciones_nuevas} inscripciones nuevas en {gestion.nombre}."
+        f"{actualizados} actualizados y {inscripciones_nuevas} inscripciones nuevas en {gestion.nombre}."
     )
     if carreras_creadas:
         mensaje += f" Carreras dadas de alta: {', '.join(carreras_creadas)}."
+    if sincronizar:
+        mensaje += f" Inscripciones retiradas: {retiradas}; reactivadas: {reactivadas}."
     if limitados:
         mensaje += f" {limitados} postulante(s) ya tenían {MAXIMO_CARRERAS} carreras y no se agregó más."
     if avisos:
